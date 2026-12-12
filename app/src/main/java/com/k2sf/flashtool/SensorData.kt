@@ -97,4 +97,3 @@ data class SensorData(
         }
     }
 }
-ผ
