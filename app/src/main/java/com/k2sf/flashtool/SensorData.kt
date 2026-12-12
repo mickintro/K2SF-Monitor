@@ -15,7 +15,10 @@ data class SensorData(
     val injectorMs: Double = 0.0,
     val ignAdvDeg: Double = 0.0,
     val o2Volt: Double = 0.0,
-    val rawPayload: ByteArray = ByteArray(0)
+    val stftPercent: Double = 0.0,
+    val ltftPercent: Double = 0.0,
+    val rawPayload: ByteArray = ByteArray(0),
+    val rawTable20: ByteArray = ByteArray(0)
 ) {
     companion object {
         private fun u8(b: ByteArray, idx: Int): Int =
@@ -26,7 +29,10 @@ data class SensorData(
                 ((b[idx].toInt() and 0xFF) shl 8) or (b[idx + 1].toInt() and 0xFF)
             } else 0
 
-        fun fromTable17(p: ByteArray): SensorData {
+        private fun decodeTrimByte(raw: Int): Double =
+            ((raw - 128) * 100.0) / 128.0
+
+        fun fromTable17(p: ByteArray, t20: ByteArray = ByteArray(0)): SensorData {
             val rpm = u16(p, 0)
             val tpsV = u8(p, 2) * 5.0 / 256.0
             val tpsPct = u8(p, 3) * 0.5
@@ -40,7 +46,22 @@ data class SensorData(
             val speed = u8(p, 13)
             val injMs = u16(p, 14) / 256.0
             val ignAdv = (u8(p, 16) * 0.5) - 64.0
-            val o2V = if (p.size > 20) u8(p, 20) * 5.0 / 256.0 else 0.0
+
+            val o2V = when {
+                t20.isNotEmpty() -> u8(t20, 0) * 5.0 / 256.0
+                p.size > 20 -> u8(p, 20) * 5.0 / 256.0
+                else -> 0.0
+            }
+            val stft = when {
+                t20.size >= 2 -> decodeTrimByte(u8(t20, 1))
+                p.size > 21 -> decodeTrimByte(u8(p, 21))
+                else -> 0.0
+            }
+            val ltft = when {
+                t20.size >= 3 -> decodeTrimByte(u8(t20, 2))
+                p.size > 22 -> decodeTrimByte(u8(p, 22))
+                else -> 0.0
+            }
 
             return SensorData(
                 rpm = rpm,
@@ -57,11 +78,14 @@ data class SensorData(
                 injectorMs = injMs,
                 ignAdvDeg = ignAdv,
                 o2Volt = o2V,
-                rawPayload = p
+                stftPercent = stft,
+                ltftPercent = ltft,
+                rawPayload = p,
+                rawTable20 = t20
             )
         }
 
-        fun fromTable11(p: ByteArray): SensorData {
+        fun fromTable11(p: ByteArray, t20: ByteArray = ByteArray(0)): SensorData {
             val rpm = u16(p, 0)
             val tpsV = u8(p, 2) * 5.0 / 256.0
             val tpsPct = u8(p, 3) * 0.5
@@ -75,7 +99,22 @@ data class SensorData(
             val speed = u8(p, 12)
             val injMs = u16(p, 13) / 256.0
             val ignAdv = (u8(p, 15) * 0.5) - 64.0
-            val o2V = if (p.size > 17) u8(p, 17) * 5.0 / 256.0 else 0.0
+
+            val o2V = when {
+                t20.isNotEmpty() -> u8(t20, 0) * 5.0 / 256.0
+                p.size > 17 -> u8(p, 17) * 5.0 / 256.0
+                else -> 0.0
+            }
+            val stft = when {
+                t20.size >= 2 -> decodeTrimByte(u8(t20, 1))
+                p.size > 18 -> decodeTrimByte(u8(p, 18))
+                else -> 0.0
+            }
+            val ltft = when {
+                t20.size >= 3 -> decodeTrimByte(u8(t20, 2))
+                p.size > 19 -> decodeTrimByte(u8(p, 19))
+                else -> 0.0
+            }
 
             return SensorData(
                 rpm = rpm,
@@ -92,7 +131,10 @@ data class SensorData(
                 injectorMs = injMs,
                 ignAdvDeg = ignAdv,
                 o2Volt = o2V,
-                rawPayload = p
+                stftPercent = stft,
+                ltftPercent = ltft,
+                rawPayload = p,
+                rawTable20 = t20
             )
         }
     }
