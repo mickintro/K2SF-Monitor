@@ -5,6 +5,9 @@ import java.io.ByteArrayOutputStream
 
 class HondaKline(private val port: UsbSerialPort) {
 
+    private var pollCount = 0
+    private var cachedTable20 = ByteArray(0)
+
     companion object {
         const val EXPECTED_BIN_SIZE = 262144 // 256 KB (Click 160 K2SF-T01)
 
@@ -49,6 +52,8 @@ class HondaKline(private val port: UsbSerialPort) {
     }
 
     fun fastInit(log: (String) -> Unit): Boolean {
+        pollCount = 0
+        cachedTable20 = ByteArray(0)
         configurePort()
         log("เริ่ม Fast Init (LOW 70ms -> HIGH 120ms)...")
 
@@ -72,16 +77,34 @@ class HondaKline(private val port: UsbSerialPort) {
         return initResp.isNotEmpty()
     }
 
+    fun pollTable20(): ByteArray {
+        val cmd = buildPacket(0x72, 0x05, 0x71, 0x20)
+        val resp = sendAndReceive(cmd, 150)
+        if (resp.size >= 6 && resp[0] == 0x02.toByte()) {
+            return resp.copyOfRange(4, resp.size - 1)
+        }
+        return ByteArray(0)
+    }
+
     fun pollSensors(tableId: Int): SensorData? {
         val cmd = buildPacket(0x72, 0x05, 0x71, tableId)
         val resp = sendAndReceive(cmd, 180)
         if (resp.size < 6 || resp[0] != 0x02.toByte()) return null
 
         val payload = resp.copyOfRange(4, resp.size - 1)
+
+        if (pollCount % 3 == 0) {
+            val t20 = pollTable20()
+            if (t20.isNotEmpty()) {
+                cachedTable20 = t20
+            }
+        }
+        pollCount++
+
         return if (tableId == 0x11) {
-            SensorData.fromTable11(payload)
+            SensorData.fromTable11(payload, cachedTable20)
         } else {
-            SensorData.fromTable17(payload)
+            SensorData.fromTable17(payload, cachedTable20)
         }
     }
 
