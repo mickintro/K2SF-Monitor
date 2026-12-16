@@ -207,4 +207,3 @@ class HondaKline(private val port: UsbSerialPort) {
         return finalResp
     }
 }
-/
