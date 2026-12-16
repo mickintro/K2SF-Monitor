@@ -520,7 +520,7 @@ object BinEditor {
         }
         val sb = StringBuilder()
         sb.append("=== ผลเทียบไฟล์ .BIN (Diff) ===\n")
-        sb.append("ขนาดไฟล์หลัก: ${binA.size} B \vert{} ไฟล์เทียบ: ${binB.size} B\n")
+        sb.append("ขนาดไฟล์หลัก: ${binA.size} B | ไฟล์เทียบ: ${binB.size} B\n")
         sb.append("พบตำแหน่งที่ต่างกันทั้งหมด: $totalDiffs ไบต์\n\n")
         if (diffs.isEmpty()) {
             sb.append("ไฟล์ทั้งสองเหมือนกัน 100%")
