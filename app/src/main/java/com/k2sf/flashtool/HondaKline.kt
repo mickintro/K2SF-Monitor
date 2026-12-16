@@ -2,9 +2,13 @@ package com.k2sf.flashtool
 
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class HondaKline(private val port: UsbSerialPort) {
 
+    var onTraffic: ((String) -> Unit)? = null
     private var pollCount = 0
     private var cachedTable20 = ByteArray(0)
 
@@ -43,6 +47,9 @@ class HondaKline(private val port: UsbSerialPort) {
         }
     }
 
+    private fun nowStamp(): String =
+        SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+
     fun configurePort() {
         port.setParameters(10400, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
         try {
@@ -75,6 +82,27 @@ class HondaKline(private val port: UsbSerialPort) {
         val initResp = sendAndReceive(initCmd, 250)
         log("Init RX: ${if (initResp.isEmpty()) "(ไม่ตอบกลับ)" else toHex(initResp)}")
         return initResp.isNotEmpty()
+    }
+
+    fun probeEcuTables(): String {
+        val tables = listOf(0x00, 0x10, 0x11, 0x17, 0x20, 0x21, 0xD0, 0xD1)
+        val sb = StringBuilder()
+        sb.append("=== สแกนตารางที่กล่อง K2SF-T01 ตอบกลับ ===\n\n")
+
+        for (t in tables) {
+            val cmd = buildPacket(0x72, 0x05, 0x71, t)
+            val resp = sendAndReceive(cmd, 200)
+            if (resp.size >= 6 && resp[0] == 0x02.toByte()) {
+                val payload = resp.copyOfRange(4, resp.size - 1)
+                sb.append(String.format(Locale.US, "TABLE 0x%02X (%d bytes) -> OK\n", t, payload.size))
+                sb.append("HEX: ${toHex(payload)}\n")
+                sb.append(formatIndexedBytes(payload)).append("\n\n")
+            } else {
+                sb.append(String.format(Locale.US, "TABLE 0x%02X -> ไม่ตอบกลับ / ไม่รองรับ\n", t))
+            }
+            Thread.sleep(30)
+        }
+        return sb.toString()
     }
 
     fun pollTable20(): ByteArray {
@@ -115,7 +143,7 @@ class HondaKline(private val port: UsbSerialPort) {
         listOf("Current" to 0x74, "Stored" to 0x73).forEach { (label, sub) ->
             val cmd = buildPacket(0x72, 0x05, sub, 0x01)
             val resp = sendAndReceive(cmd, 250)
-            rawLog.append("$label RX: ${toHex(resp)}\n")
+            rawLog.append("$label RX:${toHex(resp)}\n")
             if (resp.size >= 6 && resp[0] == 0x02.toByte()) {
                 val payload = resp.copyOfRange(4, resp.size - 1)
                 var i = 0
@@ -138,11 +166,13 @@ class HondaKline(private val port: UsbSerialPort) {
     }
 
     fun sendAndReceive(cmd: ByteArray, timeoutMs: Int): ByteArray {
+        onTraffic?.invoke("[${nowStamp()}] TX >>${toHex(cmd)}")
         port.write(cmd, 200)
 
         val buffer = ByteArrayOutputStream()
         val temp = ByteArray(128)
         val deadline = System.currentTimeMillis() + timeoutMs
+        var result: ByteArray? = null
 
         while (System.currentTimeMillis() < deadline) {
             val len = port.read(temp, 20)
@@ -157,17 +187,24 @@ class HondaKline(private val port: UsbSerialPort) {
                 if (respLen >= 2 && current[offset] == 0x02.toByte()) {
                     val expectedFrameLen = current[offset + 1].toInt() and 0xFF
                     if (expectedFrameLen in 4..64 && respLen >= expectedFrameLen) {
-                        return current.copyOfRange(offset, offset + expectedFrameLen)
+                        result = current.copyOfRange(offset, offset + expectedFrameLen)
+                        break
                     }
                 }
             }
         }
 
-        val raw = buffer.toByteArray()
-        return if (raw.size >= cmd.size && raw.copyOfRange(0, cmd.size).contentEquals(cmd)) {
-            raw.copyOfRange(cmd.size, raw.size)
-        } else {
-            raw
+        val finalResp = result ?: run {
+            val raw = buffer.toByteArray()
+            if (raw.size >= cmd.size && raw.copyOfRange(0, cmd.size).contentEquals(cmd)) {
+                raw.copyOfRange(cmd.size, raw.size)
+            } else {
+                raw
+            }
         }
+
+        onTraffic?.invoke("[${nowStamp()}] RX <<${if (finalResp.isEmpty()) "(timeout)" else toHex(finalResp)}")
+        return finalResp
     }
 }
+/
