@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -19,10 +20,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -30,6 +34,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.hoho.android.usbserial.driver.UsbSerialPort
@@ -68,6 +73,13 @@ class MainActivity : AppCompatActivity() {
     private var peakSpeed = 0
     private var peakTps = 0.0
 
+    // Drag / Acceleration Timer (0-60 / 0-80 / 0-100 km/h)
+    private var dragArmed = true
+    private var dragStartMs = 0L
+    private var time0to60 = 0.0
+    private var time0to80 = 0.0
+    private var time0to100 = 0.0
+
     private var csvWriter: BufferedWriter? = null
     private var logStartTimeMs = 0L
 
@@ -75,7 +87,14 @@ class MainActivity : AppCompatActivity() {
     private var currentMapMode = FuelMapMode.INJ_AVG
     private val commLogLines = mutableListOf<String>()
 
-    // Drawer & Navigation State
+    // Remap Editor State (.bin + .xdf)
+    private var loadedBin: ByteArray? = null
+    private var loadedXdf: XdfDocument? = null
+    private var activeXdfTable: XdfTable? = null
+    private var selectedRemapRow = 0
+    private var selectedRemapCol = 0
+
+    // Drawer & Navigation
     private var isDrawerOpen = false
     private var drawerWidthPx = 0
     private var currentPageIndex = 0
@@ -84,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private val drawerItems = mutableListOf<Pair<LinearLayout, TextView>>()
     private val pageContainers = mutableListOf<LinearLayout>()
 
-    // Top Header
+    // Top Header & Dock
     private lateinit var tvHeaderTitle: TextView
     private lateinit var tvHeaderSub: TextView
     private lateinit var tvConnBadge: TextView
@@ -93,8 +112,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLiveToggle: Button
     private lateinit var btnRecToggle: Button
 
-    // Dashboard (Dasbor) Views
+    // Page 0: Dashboard (FKB / สมองรถ Style)
     private lateinit var rpmGauge: TachometerView
+    private lateinit var dashLiveGraph: LiveGraphView
+    private lateinit var tvAfrStatus: TextView
+    private lateinit var tvDutyCycle: TextView
     private lateinit var tvDashTps: TextView
     private lateinit var barDashTps: MiniBarView
     private lateinit var tvDashSpeed: TextView
@@ -104,8 +126,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var barDashLtft: MiniBarView
     private lateinit var tvDashEct: TextView
     private lateinit var tvDashBatt: TextView
+    private lateinit var tvDragTimer: TextView
 
-    // Live Data Views
+    // Page 1: Live Data (Full Sensors + Graph)
+    private lateinit var livePageGraph: LiveGraphView
     private lateinit var tvLiveRpm: TextView
     private lateinit var tvLiveRate: TextView
     private lateinit var tvTps: TextView
@@ -123,36 +147,49 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLtft: TextView
     private lateinit var barLtft: MiniBarView
     private lateinit var tvMap: TextView
+    private lateinit var tvLiveDuty: TextView
 
-    // Live Map Views
+    // Page 2: Live Fuel Map
     private lateinit var tvMapLiveSummary: TextView
     private lateinit var fuelMapGridView: FuelMapGridView
     private val mapModeButtons = mutableListOf<Pair<FuelMapMode, Button>>()
 
-    // Diagnostik / Info ECU / Tuning / Log / Settings
+    // Page 3-7
     private lateinit var tvDtcLog: TextView
     private lateinit var tvEcuInfo: TextView
     private lateinit var tvBinInfo: TextView
-    private lateinit var tvBinHexPreview: TextView
+    private lateinit var tvRemapSelection: TextView
+    private lateinit var remapTableGrid: RemapTableGridView
+    private lateinit var remapConstContainer: LinearLayout
+    private lateinit var tvBinDiffOutput: TextView
     private lateinit var tvRawInspector: TextView
     private lateinit var tvCommLog: TextView
     private lateinit var tvSettingsInfo: TextView
-    private var loadedBin: ByteArray? = null
 
     private val pageTitles = listOf(
-        "แดชบอร์ด (Dasbor)",
-        "ค่าสด (Live Data)",
+        "แดชบอร์ด (สมองรถ)",
+        "ค่าสด & กราฟ (FKB Live)",
         "ตารางฉีดสด (Live Map)",
         "อ่าน/ลบโค้ด (Diagnostik)",
-        "ข้อมูลกล่อง (Info ECU)",
-        "จูน & แฟลช (Tuning)",
-        "Log การสื่อสาร",
-        "ตั้งค่า (Pengaturan)"
+        "สแกนกล่อง (Info ECU)",
+        "รีแมพไฟล์ (.BIN + .XDF)",
+        "Log การสื่อสาร (TX/RX)",
+        "ตั้งค่า (Settings)"
     )
 
     private val pickBinLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             uri?.let { loadBinFile(it) }
+        }
+
+    private val pickXdfLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            uri?.let { loadXdfFile(it) }
+        }
+
+    private val pickDiffBinLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            uri?.let { compareSecondBin(it) }
         }
 
     private val usbReceiver = object : BroadcastReceiver() {
@@ -183,13 +220,9 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (isDrawerOpen) {
-                    closeDrawer()
-                } else if (currentPageIndex != 0) {
-                    selectPage(0)
-                } else {
-                    finish()
-                }
+                if (isDrawerOpen) closeDrawer()
+                else if (currentPageIndex != 0) selectPage(0)
+                else finish()
             }
         })
 
@@ -227,8 +260,8 @@ class MainActivity : AppCompatActivity() {
         topHex: String,
         bottomHex: String,
         strokeHex: String = "#1E2E3E",
-        radiusDp: Int = 12,
-        textSp: Float = 12f,
+        radiusDp: Int = 10,
+        textSp: Float = 11.5f,
         textColorHex: String = "#FFFFFF",
         onClick: () -> Unit
     ): Button {
@@ -240,9 +273,9 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             stateListAnimator = null
             background = gradBg(topHex, bottomHex, strokeHex, radiusDp)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            minHeight = dp(38)
-            minimumHeight = dp(38)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            minHeight = dp(36)
+            minimumHeight = dp(36)
             setOnClickListener { onClick() }
         }
     }
@@ -252,7 +285,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#0A1118"))
         }
 
-        // --- 1. Main Screen Container ---
         val mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -262,7 +294,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top App Bar (RevCore style: Hamburger + Title + Status Badge + Table + Power)
+        // --- Top Bar ---
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -273,10 +305,9 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(8) }
         }
 
-        val btnMenu = styledBtn("☰", "#132230", "#0E1A26", "#23384B", 10, 17f, "#2DD4BF") {
+        topBar.addView(styledBtn("☰", "#132230", "#0E1A26", "#23384B", 10, 17f, "#2DD4BF") {
             openDrawer()
-        }
-        topBar.addView(btnMenu, LinearLayout.LayoutParams(dp(42), dp(38)).apply { rightMargin = dp(8) })
+        }, LinearLayout.LayoutParams(dp(42), dp(38)).apply { rightMargin = dp(8) })
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -285,11 +316,11 @@ class MainActivity : AppCompatActivity() {
         tvHeaderTitle = TextView(this).apply {
             text = pageTitles[0]
             setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 14.5f
+            textSize = 14f
             setTypeface(null, Typeface.BOLD)
         }
         tvHeaderSub = TextView(this).apply {
-            text = "เสียบสาย FTDI OTG แล้วกดเชื่อมต่อ"
+            text = "เสียบสาย FTDI OTG แล้วกดปุ่ม ⏻"
             setTextColor(Color.parseColor("#64748B"))
             textSize = 10.5f
         }
@@ -300,10 +331,10 @@ class MainActivity : AppCompatActivity() {
         tvConnBadge = TextView(this).apply {
             text = "OFFLINE"
             setTextColor(Color.parseColor("#F87171"))
-            textSize = 10f
+            textSize = 9.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             background = pillBg("#2A1215", "#7F1D1D", 10)
-            setPadding(dp(7), dp(4), dp(7), dp(4))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
         }
         topBar.addView(tvConnBadge, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -320,7 +351,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(btnPowerToggle, LinearLayout.LayoutParams(dp(38), dp(34)))
         mainCol.addView(topBar)
 
-        // Content Scroll Host
+        // --- Scrollable Page Host ---
         val contentScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -335,7 +366,7 @@ class MainActivity : AppCompatActivity() {
         pageContainers.add(buildLiveMapPage())     // 2
         pageContainers.add(buildDiagnostikPage())  // 3
         pageContainers.add(buildInfoEcuPage())     // 4
-        pageContainers.add(buildTuningPage())      // 5
+        pageContainers.add(buildRemapPage())       // 5
         pageContainers.add(buildCommLogPage())     // 6
         pageContainers.add(buildSettingsPage())    // 7
 
@@ -343,7 +374,7 @@ class MainActivity : AppCompatActivity() {
         contentScroll.addView(contentHost)
         mainCol.addView(contentScroll)
 
-        // Bottom Floating Control Dock
+        // --- Bottom Control Dock ---
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = pillBg("#0F1822", "#1B2A38", 14)
@@ -357,9 +388,8 @@ class MainActivity : AppCompatActivity() {
         }
         btnLiveToggle = styledBtn("▶ START LIVE", "#0D9488", "#0F766E", "#2DD4BF", 10, 11.5f) { toggleLivePolling() }
         btnRecToggle = styledBtn("● REC CSV", "#DC2626", "#991B1B", "#F87171", 10, 11.5f) { toggleRecording() }
-        val btnResetPeak = styledBtn("↺ PEAK", "#1E293B", "#0F172A", "#334155", 10, 11.5f, "#CBD5E1") {
-            peakRpm = 0; peakSpeed = 0; peakTps = 0.0
-            rpmGauge.update(0, 0, 0)
+        val btnResetPeak = styledBtn("↺ RESET", "#1E293B", "#0F172A", "#334155", 10, 11.5f, "#CBD5E1") {
+            resetPeaksAndDrag()
         }
         dock.addView(btnLiveToggle, dockLp)
         dock.addView(btnRecToggle, dockLp)
@@ -368,19 +398,17 @@ class MainActivity : AppCompatActivity() {
 
         rootFrame.addView(mainCol)
 
-        // --- 2. Drawer Scrim Overlay ---
+        // --- Drawer Overlay ---
         drawerScrim = View(this).apply {
             setBackgroundColor(Color.parseColor("#B3000000"))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
             setOnClickListener { closeDrawer() }
         }
         rootFrame.addView(drawerScrim)
 
-        // --- 3. RevCore-Style Slide-Out Drawer ---
         drawerPanel = buildDrawerPanel()
         rootFrame.addView(drawerPanel)
 
@@ -396,9 +424,7 @@ class MainActivity : AppCompatActivity() {
             translationX = -drawerWidthPx.toFloat()
             elevation = dp(16).toFloat()
             layoutParams = FrameLayout.LayoutParams(
-                drawerWidthPx,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.START
+                drawerWidthPx, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START
             )
         }
 
@@ -407,7 +433,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(22), dp(16), dp(20))
         }
 
-        // Brand Header (RevCore Style)
         col.addView(TextView(this).apply {
             text = "K2SF Core"
             setTextColor(Color.parseColor("#2DD4BF"))
@@ -415,14 +440,13 @@ class MainActivity : AppCompatActivity() {
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         })
         col.addView(TextView(this).apply {
-            text = "v2.0 (Click 160 ECU Diagnostics & Tuning)"
+            text = "v3.0 • FKB / สมองรถ / Remap Suite"
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(4), 0, dp(16))
         })
 
-        // Divider
         col.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#1B2A38"))
             layoutParams = LinearLayout.LayoutParams(
@@ -431,14 +455,14 @@ class MainActivity : AppCompatActivity() {
         })
 
         val menuSpec = listOf(
-            "▦" to "แดชบอร์ด (Dasbor)",
-            "▶" to "ค่าสด (Live Data)",
+            "▦" to "แดชบอร์ด (สมองรถ)",
+            "▶" to "ค่าสด & กราฟ (FKB)",
             "⊞" to "ตารางฉีดสด (Live Map)",
-            "▲" to "อ่าน/ลบโค้ด (Diagnostik)",
-            "ⓘ" to "ข้อมูลกล่อง (Info ECU)",
-            "⚒" to "จูน & แฟลช (Tuning)",
+            "▲" to "อ่าน/ลบโค้ด (DTC)",
+            "ⓘ" to "สแกนกล่อง (Info ECU)",
+            "⚒" to "รีแมพ (.BIN + .XDF)",
             ">_" to "Log การสื่อสาร",
-            "⚙" to "ตั้งค่า (Pengaturan)"
+            "⚙" to "ตั้งค่า (Settings)"
         )
 
         drawerItems.clear()
@@ -474,7 +498,6 @@ class MainActivity : AppCompatActivity() {
             drawerItems.add(row to tvLabel)
         }
 
-        // Bottom Divider & Exit (Keluar)
         col.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#1B2A38"))
             layoutParams = LinearLayout.LayoutParams(
@@ -495,7 +518,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(28), LinearLayout.LayoutParams.WRAP_CONTENT)
         })
         exitRow.addView(TextView(this).apply {
-            text = "ออกจากแอป (Keluar)"
+            text = "ออกจากแอป"
             textSize = 14f
             setTextColor(Color.parseColor("#F87171"))
             typeface = Typeface.DEFAULT_BOLD
@@ -543,23 +566,28 @@ class MainActivity : AppCompatActivity() {
                 tvIcon.setTextColor(Color.parseColor("#64748B"))
             }
         }
-        if (index == 2 && ::fuelMapGridView.isInitialized) {
-            fuelMapGridView.invalidate()
-        }
-        if (index == 6 && ::tvCommLog.isInitialized) {
-            refreshCommLogView()
-        }
+        if (index == 2 && ::fuelMapGridView.isInitialized) fuelMapGridView.invalidate()
+        if (index == 6 && ::tvCommLog.isInitialized) refreshCommLogView()
     }
 
     private fun toggleActiveTable() {
         activeTableId = if (activeTableId == 0x17) 0x11 else 0x17
-        val label = if (activeTableId == 0x17) "0x17" else "0x11"
-        btnTableBadge.text = label
+        btnTableBadge.text = if (activeTableId == 0x17) "0x17" else "0x11"
         if (::tvSettingsInfo.isInitialized) refreshSettingsInfo()
     }
 
+    private fun resetPeaksAndDrag() {
+        peakRpm = 0; peakSpeed = 0; peakTps = 0.0
+        dragArmed = true; dragStartMs = 0L
+        time0to60 = 0.0; time0to80 = 0.0; time0to100 = 0.0
+        rpmGauge.update(0, 0, 0)
+        dashLiveGraph.clear()
+        livePageGraph.clear()
+        updateDragLabel(0)
+    }
+
     // =========================================================================
-    // Helper Cards
+    // Helper Telemetry Cards
     // =========================================================================
     private fun makeTelemetryCard(
         label: String,
@@ -574,7 +602,7 @@ class MainActivity : AppCompatActivity() {
                 setMargins(dp(4), dp(4), dp(4), dp(4))
             }
         }
-        val strip = View(this).apply {
+        outer.addView(View(this).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(accentHex))
                 cornerRadii = floatArrayOf(
@@ -583,12 +611,11 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             layoutParams = LinearLayout.LayoutParams(dp(4), LinearLayout.LayoutParams.MATCH_PARENT)
-        }
-        outer.addView(strip)
+        })
 
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(11), dp(9), dp(11), dp(9))
+            setPadding(dp(11), dp(8), dp(11), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         inner.addView(TextView(this).apply {
@@ -600,7 +627,7 @@ class MainActivity : AppCompatActivity() {
         val valView = TextView(this).apply {
             text = initial
             setTextColor(Color.parseColor(accentHex))
-            textSize = 20.5f
+            textSize = 20f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setPadding(0, dp(2), 0, 0)
         }
@@ -610,7 +637,7 @@ class MainActivity : AppCompatActivity() {
             MiniBarView(this, centered = (barMode == 2), defaultColor = Color.parseColor(accentHex)).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(6)
-                ).apply { topMargin = dp(6) }
+                ).apply { topMargin = dp(5) }
             }.also { inner.addView(it) }
         } else null
 
@@ -619,36 +646,67 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addRow(parent: LinearLayout, left: View, right: View) {
-        val row = LinearLayout(this).apply {
+        parent.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(left)
             addView(right)
-        }
-        parent.addView(row)
+        })
     }
 
     // =========================================================================
-    // Page 0: Dashboard (Dasbor)
+    // Page 0: Dashboard (สมองรถ / FKB Style)
     // =========================================================================
     private fun buildDashboardPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        // Hero Gauge
         val gaugeCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = gradBg("#111D2B", "#0C1520", "#1C3548", 16)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(dp(4), dp(2), dp(4), dp(6)) }
         }
         rpmGauge = TachometerView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(215)
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(200))
         }
         gaugeCard.addView(rpmGauge)
+
+        // Tuner Status Bar (AFR Status + Injector Duty %)
+        val statusStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        tvAfrStatus = TextView(this).apply {
+            text = "ส่วนผสม O2: รอสัญญาณ"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvDutyCycle = TextView(this).apply {
+            text = "DUTY: 0.0%"
+            setTextColor(Color.parseColor("#C084FC"))
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        statusStrip.addView(tvAfrStatus)
+        statusStrip.addView(tvDutyCycle)
+        gaugeCard.addView(statusStrip)
         layout.addView(gaugeCard)
 
+        // Live Scrolling Waveform Graph (FKB Monitor style)
+        dashLiveGraph = LiveGraphView(this).apply {
+            background = pillBg("#0D1520", "#1C2C3D", 14)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(105)
+            ).apply { setMargins(dp(4), 0, dp(4), dp(6)) }
+        }
+        layout.addView(dashLiveGraph)
+
+        // Core Cards
         val (cTps, vTps, bTps) = makeTelemetryCard("TPS คันเร่ง", "0.0 %", "#38BDF8", barMode = 1)
         val (cSpd, vSpd, _) = makeTelemetryCard("SPEED ความเร็ว", "0 km/h", "#2DD4BF")
         tvDashTps = vTps; barDashTps = bTps!!; tvDashSpeed = vSpd
@@ -664,22 +722,37 @@ class MainActivity : AppCompatActivity() {
         tvDashEct = vEct; tvDashBatt = vBatt
         addRow(layout, cEct, cBatt)
 
-        // Quick Shortcut Row
+        // Drag Timer Card (0-60 / 0-80 / 0-100 km/h)
+        tvDragTimer = TextView(this).apply {
+            text = "DRAG TIMER • พร้อมออกตัว (หยุดนิ่ง 0 km/h)\n0-60: --.-s   |   0-80: --.-s   |   0-100: --.-s"
+            setTextColor(Color.parseColor("#FBBF24"))
+            background = pillBg("#111B27", "#334155", 12)
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(4), dp(6), dp(4), dp(6)) }
+        }
+        layout.addView(tvDragTimer)
+
+        // Quick Shortcuts
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(2), dp(8), dp(2), dp(4))
+            setPadding(dp(2), dp(2), dp(2), dp(4))
         }
         val qlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             setMargins(dp(3), 0, dp(3), 0)
         }
-        quickRow.addView(styledBtn("⊞ ตารางฉีดสด", "#123D47", "#0D2B33", "#2DD4BF", 10, 11.5f, "#2DD4BF") {
+        quickRow.addView(styledBtn("⊞ ตารางฉีดสด", "#123D47", "#0D2B33", "#2DD4BF", 10, 11f, "#2DD4BF") {
             selectPage(2)
         }, qlp)
-        quickRow.addView(styledBtn("ⓘ สแกน Info ECU", "#152538", "#0F1B29", "#38BDF8", 10, 11.5f, "#38BDF8") {
-            selectPage(4)
+        quickRow.addView(styledBtn("⚒ รีแมพ .BIN", "#1E293B", "#0F172A", "#FBBF24", 10, 11f, "#FBBF24") {
+            selectPage(5)
         }, qlp)
-        quickRow.addView(styledBtn(">_ ดู Log TX/RX", "#1E293B", "#0F172A", "#475569", 10, 11.5f, "#CBD5E1") {
-            selectPage(6)
+        quickRow.addView(styledBtn("ⓘ สแกน ECU", "#152538", "#0F1B29", "#38BDF8", 10, 11f, "#38BDF8") {
+            selectPage(4)
         }, qlp)
         layout.addView(quickRow)
 
@@ -687,10 +760,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Page 1: Live Data (ค่าสดละเอียดครบทุกเซ็นเซอร์)
+    // Page 1: FKB Live Data (Full Sensors + Big Graph)
     // =========================================================================
     private fun buildLiveDataPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        livePageGraph = LiveGraphView(this).apply {
+            background = pillBg("#0D1520", "#1C2C3D", 14)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(135)
+            ).apply { setMargins(dp(4), dp(2), dp(4), dp(6)) }
+        }
+        layout.addView(livePageGraph)
 
         val (cRpm, vRpm, _) = makeTelemetryCard("RPM รอบเครื่อง", "0 RPM", "#2DD4BF")
         val (cRate, vRate, _) = makeTelemetryCard("POLL RATE", "0.0 Hz", "#94A3B8")
@@ -723,11 +804,9 @@ class MainActivity : AppCompatActivity() {
         addRow(layout, cEct, cIat)
 
         val (cMap, vMap, _) = makeTelemetryCard("MAP แรงดูดไอดี", "0 kPa", "#60A5FA")
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
-        }
-        tvMap = vMap
-        addRow(layout, cMap, spacer)
+        val (cDuty, vDuty, _) = makeTelemetryCard("INJ DUTY CYCLE", "0.0 %", "#C084FC")
+        tvMap = vMap; tvLiveDuty = vDuty
+        addRow(layout, cMap, cDuty)
 
         return layout
     }
@@ -787,20 +866,12 @@ class MainActivity : AppCompatActivity() {
         }, actLp)
         layout.addView(actRow)
 
-        layout.addView(TextView(this).apply {
-            text = "แกนตั้ง = RPM (1,000–10,500)  |  แกนนอน = TPS (%)  •  เลื่อนซ้าย-ขวาได้"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.5f
-            setPadding(dp(4), 0, dp(4), dp(4))
-        })
-
         fuelMapGridView = FuelMapGridView(this, fuelMapTracker)
-        val hScroll = HorizontalScrollView(this).apply {
+        layout.addView(HorizontalScrollView(this).apply {
             background = pillBg("#0B111B", "#1B2A38", 10)
             setPadding(dp(3), dp(3), dp(3), dp(3))
             addView(fuelMapGridView)
-        }
-        layout.addView(hScroll)
+        })
         return layout
     }
 
@@ -822,7 +893,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Page 3: Diagnostik (DTC)
+    // Page 3: Diagnostik (DTC + Thai Translation + ECM Reset)
     // =========================================================================
     private fun buildDiagnostikPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -843,7 +914,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(btnRow)
 
         tvDtcLog = TextView(this).apply {
-            text = "กด 'อ่านโค้ด DTC' เพื่อตรวจเช็กโค้ดไฟโชว์ปัจจุบันและประวัติที่ค้างในกล่อง K2SF-T01"
+            text = "กด 'อ่านโค้ด DTC' เพื่อตรวจเช็กโค้ดไฟโชว์พร้อมคำแปลภาษาไทย\n(ควรดับเครื่องแล้วบิดกุญแจ ON ก่อนลบโค้ดหรือรีเซ็ต ECM)"
             setTextColor(Color.parseColor("#E2E8F0"))
             background = pillBg("#111B27", "#1C2C3D", 12)
             textSize = 12f
@@ -874,7 +945,7 @@ class MainActivity : AppCompatActivity() {
                 โปรโตคอล: K-Line Fast Init (70ms LOW / 120ms HIGH, 10400 bps)
                 ขนาด ROM: 256 KB (262,144 ไบต์)
                 
-                กดปุ่มด้านบนขณะเสียบสายและเปิดกุญแจ ON เพื่อสแกนดูว่ากล่องตอบกลับตารางใดบ้าง (0x00, 0x10, 0x11, 0x17, 0x20, 0x21)
+                กดปุ่มด้านบนขณะสตาร์ทเดินเบาหรือเปิดกุญแจ ON เพื่อสแกนดูข้อมูลทุกตารางที่กล่องตอบกลับ
             """.trimIndent()
             setTextColor(Color.parseColor("#E2E8F0"))
             background = pillBg("#111B27", "#1C2C3D", 12)
@@ -887,63 +958,143 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Page 5: Tuning / Flash .BIN (Safe Preview)
+    // Page 5: Mobile Remap Suite (.BIN + .XDF Editor + BIN Diff)
     // =========================================================================
-    private fun buildTuningPage(): LinearLayout {
+    private fun buildRemapPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        layout.addView(styledBtn("📂 เลือกไฟล์ .bin (256 KB Click 160)", "#123D47", "#0D2B33", "#2DD4BF", 10, 12f, "#2DD4BF") {
+        // File Load Row
+        val fileRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val flp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            setMargins(dp(2), 0, dp(2), 0)
+        }
+        fileRow.addView(styledBtn("1. เปิด .BIN", "#123D47", "#0D2B33", "#2DD4BF", 10, 11.5f, "#2DD4BF") {
             pickBinLauncher.launch(arrayOf("*/*"))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(2), dp(2), dp(2), dp(8)) }
-        })
+        }, flp)
+        fileRow.addView(styledBtn("2. เปิด .XDF", "#152538", "#0F1B29", "#38BDF8", 10, 11.5f, "#38BDF8") {
+            pickXdfLauncher.launch(arrayOf("*/*"))
+        }, flp)
+        fileRow.addView(styledBtn("💾 เซฟ .BIN", "#0D9488", "#0F766E", "#2DD4BF", 10, 11.5f) {
+            saveEditedBinFile()
+        }, flp)
+        layout.addView(fileRow)
 
         tvBinInfo = TextView(this).apply {
-            text = "ยังไม่ได้เลือกไฟล์ .bin\n\nสถานะความปลอดภัย: โหมดตรวจสอบไฟล์ (Read-Only)\n• ตรวจขนาด 262,144 ไบต์ + ผลรวมไบต์เบื้องต้น\n• ฟังก์ชันจูนตารางน้ำมัน/ไฟ/ปลดรอบ + แก้ Checksum และอัดลงกล่อง จะเปิดใช้งานหลังใส่ Address จาก .xdf และ Serial Log ที่ยืนยันแล้วเท่านั้น"
+            text = "โหมดรีแมพไฟล์บนมือถือ (เลือก .BIN 256 KB + .XDF)\n• รองรับแก้ตารางน้ำมัน, องศาไฟ, ปลดรอบ และสวิตช์ปิด-เปิดชดเชย\n⚠️ หมายเหตุ: ไฟล์ที่เซฟออกมายังไม่แก้ ROM Checksum อัตโนมัติ กรุณาทำ Checksum ก่อนอัดลงกล่อง"
             setTextColor(Color.parseColor("#E2E8F0"))
             background = pillBg("#111B27", "#1C2C3D", 12)
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
         }
         layout.addView(tvBinInfo)
 
-        // Quick Hex Inspector buttons for K2SF-T01 zones
-        val inspectRow = LinearLayout(this).apply {
+        // Table / Constant / Diff Selector Row
+        val pickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
-        val ilp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        pickRow.addView(styledBtn("เลือกตารางจูน (Table)", "#1E293B", "#0F172A", "#38BDF8", 10, 11f, "#38BDF8") {
+            showTablePickerDialog()
+        }, flp)
+        pickRow.addView(styledBtn("ปลดรอบ/สวิตช์", "#1E293B", "#0F172A", "#FBBF24", 10, 11f, "#FBBF24") {
+            showConstantsAndFlags()
+        }, flp)
+        pickRow.addView(styledBtn("เทียบ .BIN (Diff)", "#1E293B", "#0F172A", "#C084FC", 10, 11f, "#C084FC") {
+            if (loadedBin == null) {
+                setStatus("กรุณาเปิดไฟล์ .BIN หลักก่อนเทียบ", "#FBBF24", isConnected)
+            } else {
+                pickDiffBinLauncher.launch(arrayOf("*/*"))
+            }
+        }, flp)
+        layout.addView(pickRow)
+
+        // Active Selection & Quick Edit Controls
+        tvRemapSelection = TextView(this).apply {
+            text = "ยังไม่ได้เลือกตาราง • เปิด .BIN และ .XDF แล้วกด 'เลือกตารางจูน'"
+            setTextColor(Color.parseColor("#2DD4BF"))
+            background = pillBg("#0F1822", "#1F5B68", 10)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        layout.addView(tvRemapSelection)
+
+        val editRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val elp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             setMargins(dp(2), 0, dp(2), 0)
         }
-        inspectRow.addView(styledBtn("0x030000", "#1E293B", "#0F172A", "#334155", 8, 11f, "#38BDF8") {
-            inspectBinRange(0x030000, 64)
-        }, ilp)
-        inspectRow.addView(styledBtn("0x039190", "#1E293B", "#0F172A", "#334155", 8, 11f, "#38BDF8") {
-            inspectBinRange(0x039190, 64)
-        }, ilp)
-        inspectRow.addView(styledBtn("ท้ายไฟล์", "#1E293B", "#0F172A", "#334155", 8, 11f, "#FBBF24") {
-            inspectBinRange(HondaKline.EXPECTED_BIN_SIZE - 64, 64)
-        }, ilp)
-        layout.addView(inspectRow)
+        editRow1.addView(styledBtn("-5%", "#7F1D1D", "#450A0A", "#F87171", 8, 11f) { editSelectedCellPercent(-5.0) }, elp)
+        editRow1.addView(styledBtn("-1%", "#9A3412", "#7C2D12", "#FB923C", 8, 11f) { editSelectedCellPercent(-1.0) }, elp)
+        editRow1.addView(styledBtn("+1%", "#065F46", "#064E3B", "#34D399", 8, 11f) { editSelectedCellPercent(1.0) }, elp)
+        editRow1.addView(styledBtn("+5%", "#0D9488", "#0F766E", "#2DD4BF", 8, 11f) { editSelectedCellPercent(5.0) }, elp)
+        editRow1.addView(styledBtn("กรอกค่า", "#1D4ED8", "#1E40AF", "#60A5FA", 8, 11f) { promptEditSelectedCell() }, elp)
+        layout.addView(editRow1)
 
-        tvBinHexPreview = TextView(this).apply {
-            text = "เลือกไฟล์ .bin แล้วกดปุ่มช่วง Address ด้านบนเพื่อส่องข้อมูล Hex"
+        val editRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        editRow2.addView(styledBtn("-1.0", "#334155", "#1E293B", "#64748B", 8, 10.5f) { editSelectedCellDelta(-1.0) }, elp)
+        editRow2.addView(styledBtn("+1.0", "#334155", "#1E293B", "#64748B", 8, 10.5f) { editSelectedCellDelta(1.0) }, elp)
+        editRow2.addView(styledBtn("ทั้งตาราง +2%", "#123D47", "#0D2B33", "#2DD4BF", 8, 10f, "#2DD4BF") { editWholeTablePercent(2.0) }, elp)
+        editRow2.addView(styledBtn("ทั้งตาราง -2%", "#451A03", "#290F02", "#FB923C", 8, 10f, "#FB923C") { editWholeTablePercent(-2.0) }, elp)
+        editRow2.addView(styledBtn("ตั้ง=0", "#450A0A", "#2A0606", "#F87171", 8, 10.5f, "#FECACA") { setSelectedCellZero() }, elp)
+        layout.addView(editRow2)
+
+        // Interactive Table Grid
+        remapTableGrid = RemapTableGridView(this).apply {
+            onCellSelected = { r, c ->
+                selectedRemapRow = r
+                selectedRemapCol = c
+                refreshRemapSelectionLabel()
+            }
+        }
+        layout.addView(HorizontalScrollView(this).apply {
+            background = pillBg("#0B111B", "#1B2A38", 10)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            addView(remapTableGrid)
+        })
+
+        // Constants & Flags Container
+        remapConstContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        layout.addView(remapConstContainer)
+
+        // Diff / Hex Output Box
+        tvBinDiffOutput = TextView(this).apply {
+            text = "กด 'เทียบ .BIN (Diff)' เพื่อเทียบไฟล์เดิมกับไฟล์จูนหาตำแหน่งไบต์ที่เปลี่ยนและตำแหน่ง Checksum"
             setTextColor(Color.parseColor("#4ADE80"))
             background = pillBg("#0B111B", "#1B2A38", 12)
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
         }
-        layout.addView(tvBinHexPreview)
+        layout.addView(tvBinDiffOutput)
 
         return layout
     }
 
     // =========================================================================
-    // Page 6: Log Komunikasi (TX/RX + Raw Byte Inspector)
+    // Page 6: Log Komunikasi
     // =========================================================================
     private fun buildCommLogPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -965,7 +1116,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(actRow)
 
         layout.addView(TextView(this).apply {
-            text = "LIVE RAW BYTE INSPECTOR (ใช้คาลิเบรตตำแหน่งไบต์ K2SF-T01)"
+            text = "LIVE RAW BYTE INSPECTOR (K2SF-T01)"
             setTextColor(Color.parseColor("#2DD4BF"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
@@ -1003,7 +1154,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // Page 7: Settings (Pengaturan)
+    // Page 7: Settings
     // =========================================================================
     private fun buildSettingsPage(): LinearLayout {
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1049,12 +1200,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshSettingsInfo() {
         tvSettingsInfo.text = """
-            การตั้งค่าปัจจุบัน (K2SF Core v2.0)
+            การตั้งค่าปัจจุบัน (K2SF Core v3.0)
             • ตารางอ่านค่าหลัก: Table ${if (activeTableId == 0x17) "0x17" else "0x11"}
             • ตาราง O2 / Trim: Table 0x20 (อ่านอัตโนมัติ)
             • รอบไฟเตือน Shift Light: ${rpmGauge.shiftLightRpm} RPM
             • บันทึก Log TX/RX: ${if (logTrafficEnabled) "เปิดใช้งาน" else "ปิด"}
-            • โฟลเดอร์เก็บไฟล์: Downloads/K2SF_Monitor
+            • โฟลเดอร์บันทึกไฟล์: Downloads/K2SF_Monitor
         """.trimIndent()
     }
 
@@ -1081,10 +1232,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun disconnectPort() {
         stopLivePolling()
-        try {
-            serialPort?.close()
-        } catch (_: Exception) {
-        }
+        try { serialPort?.close() } catch (_: Exception) {}
         serialPort = null
         kline = null
         setStatus("ตัดการเชื่อมต่อแล้ว", "#94A3B8", false)
@@ -1103,20 +1251,15 @@ class MainActivity : AppCompatActivity() {
             port.open(conn)
             serialPort = port
             kline = HondaKline(port).apply {
-                onTraffic = { line ->
-                    if (logTrafficEnabled) addCommLog(line)
-                }
+                onTraffic = { line -> if (logTrafficEnabled) addCommLog(line) }
             }
             setStatus("กำลังปลุกกล่อง K-Line...", "#FBBF24", false)
 
             ioExecutor.execute {
                 try {
                     val ok = kline?.fastInit { appendDtcLog(it) } ?: false
-                    if (ok) {
-                        setStatus("เชื่อมต่อ ECU สำเร็จ • พร้อมใช้งาน", "#2DD4BF", true)
-                    } else {
-                        setStatus("เปิดพอร์ตแล้ว • กล่องไม่ตอบกลับ (เช็กกุญแจ ON)", "#FBBF24", true)
-                    }
+                    if (ok) setStatus("เชื่อมต่อ ECU สำเร็จ • พร้อมใช้งาน", "#2DD4BF", true)
+                    else setStatus("เปิดพอร์ตแล้ว • กล่องไม่ตอบกลับ (เช็กกุญแจ ON)", "#FBBF24", true)
                 } catch (e: Exception) {
                     setStatus("Init Error: ${e.message}", "#F87171", false)
                 }
@@ -1177,10 +1320,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateDragTimer(speed: Int) {
+        val now = System.currentTimeMillis()
+        if (speed == 0) {
+            if (dragStartMs > 0L) {
+                dragStartMs = 0L
+            }
+            dragArmed = true
+        } else if (dragArmed && dragStartMs == 0L && speed >= 2) {
+            dragStartMs = now
+            dragArmed = false
+            time0to60 = 0.0; time0to80 = 0.0; time0to100 = 0.0
+        } else if (dragStartMs > 0L) {
+            val sec = (now - dragStartMs) / 1000.0
+            if (time0to60 == 0.0 && speed >= 60) time0to60 = sec
+            if (time0to80 == 0.0 && speed >= 80) time0to80 = sec
+            if (time0to100 == 0.0 && speed >= 100) time0to100 = sec
+        }
+        updateDragLabel(speed)
+    }
+
+    private fun updateDragLabel(speed: Int) {
+        val statusTxt = when {
+            dragStartMs > 0L && time0to100 == 0.0 -> "กำลังจับเวลา (${speed} km/h)"
+            time0to100 > 0.0 -> "ครบระยะ 0-100 แล้ว!"
+            else -> "พร้อมออกตัว (หยุดนิ่ง 0 km/h)"
+        }
+        fun fmt(t: Double) = if (t > 0.0) String.format(Locale.US, "%.2fs", t) else "--.-s"
+        tvDragTimer.text = "DRAG TIMER • $statusTxt\n0-60: ${fmt(time0to60)}   |   0-80: ${fmt(time0to80)}   |   0-100: ${fmt(time0to100)}"
+    }
+
     private fun updateDashboard(d: SensorData, hz: Double) {
         peakRpm = max(peakRpm, d.rpm)
         peakSpeed = max(peakSpeed, d.speedKmh)
         peakTps = max(peakTps, d.tpsPercent)
+
+        val dutyPct = ((d.injectorMs * d.rpm) / 1200.0).coerceIn(0.0, 100.0)
+        val totalTrim = d.stftPercent + d.ltftPercent
 
         runOnUiThread {
             val tpsTxt = String.format(Locale.US, "%.1f %%", d.tpsPercent)
@@ -1189,21 +1365,35 @@ class MainActivity : AppCompatActivity() {
             val ltftTxt = String.format(Locale.US, "%+.1f %%", d.ltftPercent)
             val ectTxt = "${d.ectC} °C"
             val battTxt = String.format(Locale.US, "%.1f V", d.batteryV)
+            val dutyTxt = String.format(Locale.US, "%.1f %%", dutyPct)
 
             val ectColor = Color.parseColor(if (d.ectC >= 100) "#F87171" else "#4ADE80")
             val battColor = Color.parseColor(if (d.batteryV < 12.2) "#F87171" else "#FDE047")
             val stftColor = Color.parseColor(if (abs(d.stftPercent) >= 10.0) "#F87171" else "#38BDF8")
             val ltftColor = Color.parseColor(if (abs(d.ltftPercent) >= 10.0) "#F87171" else "#FB923C")
-            val o2Color = when {
-                d.o2Volt < 0.45 -> Color.parseColor("#FB923C")
-                d.o2Volt <= 0.85 -> Color.parseColor("#4ADE80")
-                else -> Color.parseColor("#38BDF8")
+            val dutyColor = Color.parseColor(if (dutyPct >= 85.0) "#F87171" else "#C084FC")
+
+            val (afrLabel, o2Color) = when {
+                d.o2Volt <= 0.02 -> "O2: รอสัญญาณ" to Color.parseColor("#94A3B8")
+                d.o2Volt < 0.45 -> String.format(Locale.US, "O2: บาง (%.2fV) | Trim %+.1f%%", d.o2Volt, totalTrim) to Color.parseColor("#FB923C")
+                d.o2Volt <= 0.85 -> String.format(Locale.US, "O2: พอดี (%.2fV) | Trim %+.1f%%", d.o2Volt, totalTrim) to Color.parseColor("#4ADE80")
+                else -> String.format(Locale.US, "O2: หนา (%.2fV) | Trim %+.1f%%", d.o2Volt, totalTrim) to Color.parseColor("#38BDF8")
             }
+
+            // Graphs (4 channels normalized 0..1)
+            val rN = (d.rpm / 11000f).coerceIn(0f, 1f)
+            val tN = (d.tpsPercent / 100.0).toFloat().coerceIn(0f, 1f)
+            val oN = (d.o2Volt / 1.1).toFloat().coerceIn(0f, 1f)
+            val iN = (d.injectorMs / 10.0).toFloat().coerceIn(0f, 1f)
+            dashLiveGraph.push(rN, tN, oN, iN)
+            livePageGraph.push(rN, tN, oN, iN)
 
             // Dashboard Page
             rpmGauge.update(d.rpm, peakRpm, peakSpeed)
+            tvAfrStatus.text = afrLabel; tvAfrStatus.setTextColor(o2Color)
+            tvDutyCycle.text = "DUTY: $dutyTxt"; tvDutyCycle.setTextColor(dutyColor)
             tvDashTps.text = tpsTxt
-            barDashTps.setProgress((d.tpsPercent / 100.0).toFloat(), Color.parseColor("#38BDF8"))
+            barDashTps.setProgress(tN, Color.parseColor("#38BDF8"))
             tvDashSpeed.text = spdTxt
             tvDashStft.text = stftTxt; tvDashStft.setTextColor(stftColor)
             barDashStft.setProgress((d.stftPercent / 25.0).toFloat(), stftColor)
@@ -1211,12 +1401,12 @@ class MainActivity : AppCompatActivity() {
             barDashLtft.setProgress((d.ltftPercent / 25.0).toFloat(), ltftColor)
             tvDashEct.text = ectTxt; tvDashEct.setTextColor(ectColor)
             tvDashBatt.text = battTxt; tvDashBatt.setTextColor(battColor)
+            updateDragTimer(d.speedKmh)
 
             // Live Data Page
             tvLiveRpm.text = "${d.rpm} RPM"
             tvLiveRate.text = String.format(Locale.US, "%.1f Hz", hz)
-            tvTps.text = tpsTxt
-            barTps.setProgress((d.tpsPercent / 100.0).toFloat(), Color.parseColor("#38BDF8"))
+            tvTps.text = tpsTxt; barTps.setProgress(tN, Color.parseColor("#38BDF8"))
             tvSpeed.text = spdTxt
             tvIgn.text = String.format(Locale.US, "%.1f °", d.ignAdvDeg)
             tvInj.text = String.format(Locale.US, "%.2f ms", d.injectorMs)
@@ -1225,11 +1415,12 @@ class MainActivity : AppCompatActivity() {
             tvLtft.text = ltftTxt; tvLtft.setTextColor(ltftColor)
             barLtft.setProgress((d.ltftPercent / 25.0).toFloat(), ltftColor)
             tvO2.text = String.format(Locale.US, "%.2f V", d.o2Volt); tvO2.setTextColor(o2Color)
-            barO2.setProgress((d.o2Volt / 1.0).toFloat(), o2Color)
+            barO2.setProgress(oN, o2Color)
             tvBatt.text = battTxt; tvBatt.setTextColor(battColor)
             tvEct.text = ectTxt; tvEct.setTextColor(ectColor)
             tvIat.text = "${d.iatC} °C"
             tvMap.text = "${d.mapKpa} kPa"
+            tvLiveDuty.text = dutyTxt; tvLiveDuty.setTextColor(dutyColor)
 
             // Live Map Page
             tvMapLiveSummary.text = String.format(
@@ -1237,11 +1428,9 @@ class MainActivity : AppCompatActivity() {
                 "RPM: %d | TPS: %.1f%% | INJ: %.2f ms | เก็บแล้ว: %d จุด",
                 d.rpm, d.tpsPercent, d.injectorMs, fuelMapTracker.getTotalSamples()
             )
-            if (currentPageIndex == 2) {
-                fuelMapGridView.invalidate()
-            }
+            if (currentPageIndex == 2) fuelMapGridView.invalidate()
 
-            // Raw Inspector & Comm Log
+            // Comm Log Page
             if (currentPageIndex == 6) {
                 val mainHex = HondaKline.formatIndexedBytes(d.rawPayload)
                 val t20Hex = HondaKline.formatIndexedBytes(d.rawTable20)
@@ -1256,9 +1445,266 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // File Exports (CSV / TXT)
+    // Remap File Actions (.BIN + .XDF + Diff + Save)
     // =========================================================================
-    private fun saveTextToDownloads(fileName: String, content: String, mimeType: String) {
+    private fun loadBinFile(uri: Uri) {
+        try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            loadedBin = bytes.copyOf()
+            refreshBinSummary()
+            if (activeXdfTable != null) {
+                remapTableGrid.bind(loadedBin, activeXdfTable)
+                refreshRemapSelectionLabel()
+            }
+            if (loadedXdf != null) showConstantsAndFlags()
+        } catch (e: Exception) {
+            tvBinInfo.text = "อ่านไฟล์ .bin ไม่สำเร็จ: ${e.message}"
+        }
+    }
+
+    private fun loadXdfFile(uri: Uri) {
+        try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            val res = XdfParser.parse(bytes)
+            if (res.isFailure) {
+                tvBinInfo.text = "เปิด .XDF ไม่ได้: ${res.exceptionOrNull()?.message}\n(หากไฟล์ .xdf เข้ารหัส ให้ใช้ปุ่ม 'เทียบ .BIN (Diff)' หรือส่ง Address จาก TunerPro มาฝังลงแอปแทน)"
+                return
+            }
+            val doc = res.getOrThrow()
+            loadedXdf = doc
+            activeXdfTable = doc.tables.firstOrNull()
+            selectedRemapRow = 0; selectedRemapCol = 0
+            refreshBinSummary()
+            remapTableGrid.bind(loadedBin, activeXdfTable)
+            refreshRemapSelectionLabel()
+            showConstantsAndFlags()
+        } catch (e: Exception) {
+            tvBinInfo.text = "อ่านไฟล์ .xdf ไม่สำเร็จ: ${e.message}"
+        }
+    }
+
+    private fun refreshBinSummary() {
+        val bin = loadedBin
+        val xdf = loadedXdf
+        val binLine = if (bin != null) {
+            val okSize = bin.size == HondaKline.EXPECTED_BIN_SIZE
+            "ไฟล์ .BIN: ${bin.size} ไบต์ (${if (okSize) "ผ่าน 256 KB" else "ขนาดไม่ตรง!"})"
+        } else "ไฟล์ .BIN: ยังไม่ได้เลือก"
+
+        val xdfLine = if (xdf != null) {
+            "ไฟล์ .XDF: ${xdf.title} (${xdf.tables.size} ตาราง | ${xdf.constants.size} ค่าคงที่ | ${xdf.flags.size} สวิตช์)"
+        } else "ไฟล์ .XDF: ยังไม่ได้เลือก"
+
+        tvBinInfo.text = "$binLine\n$xdfLine\n⚠️ ไฟล์ที่เซฟจากแอปต้องทำ Checksum ก่อนอัดลงกล่อง ECU"
+    }
+
+    private fun showTablePickerDialog() {
+        val xdf = loadedXdf ?: run {
+            setStatus("กรุณากด '2. เปิด .XDF' ก่อนเลือกตาราง", "#FBBF24", isConnected)
+            return
+        }
+        if (xdf.tables.isEmpty()) {
+            setStatus("ไม่พบตารางในไฟล์ .XDF นี้", "#F87171", isConnected)
+            return
+        }
+        val names = xdf.tables.map { "${it.title} (${it.rows}×${it.cols})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("เลือกตารางจูน (${xdf.tables.size} ตาราง)")
+            .setItems(names) { _, which ->
+                activeXdfTable = xdf.tables[which]
+                selectedRemapRow = 0; selectedRemapCol = 0
+                remapTableGrid.bind(loadedBin, activeXdfTable)
+                refreshRemapSelectionLabel()
+            }
+            .show()
+    }
+
+    private fun refreshRemapSelectionLabel() {
+        val bin = loadedBin
+        val tbl = activeXdfTable
+        if (bin == null || tbl == null) {
+            tvRemapSelection.text = "กรุณาเปิดทั้งไฟล์ .BIN และ .XDF เพื่อแก้ไขตาราง"
+            return
+        }
+        val r = selectedRemapRow.coerceIn(0, tbl.rows - 1)
+        val c = selectedRemapCol.coerceIn(0, tbl.cols - 1)
+        val v = BinEditor.readTableValue(bin, tbl, r, c)
+        val addr = BinEditor.cellAddress(tbl, r, c)
+        val yLbl = tbl.yLabels.getOrNull(r) ?: r.toString()
+        val xLbl = tbl.xLabels.getOrNull(c) ?: c.toString()
+        tvRemapSelection.text = String.format(
+            Locale.US,
+            "%s  [Y:%s, X:%s]  =  %.3f  (@0x%06X)",
+            tbl.title, yLbl, xLbl, v, addr
+        )
+    }
+
+    private fun editSelectedCellPercent(pct: Double) {
+        val bin = loadedBin ?: return
+        val tbl = activeXdfTable ?: return
+        BinEditor.adjustTablePercent(bin, tbl, selectedRemapRow, selectedRemapCol, pct)
+        remapTableGrid.invalidate()
+        refreshRemapSelectionLabel()
+    }
+
+    private fun editSelectedCellDelta(delta: Double) {
+        val bin = loadedBin ?: return
+        val tbl = activeXdfTable ?: return
+        BinEditor.adjustTableDelta(bin, tbl, selectedRemapRow, selectedRemapCol, delta)
+        remapTableGrid.invalidate()
+        refreshRemapSelectionLabel()
+    }
+
+    private fun editWholeTablePercent(pct: Double) {
+        val bin = loadedBin ?: return
+        val tbl = activeXdfTable ?: return
+        BinEditor.adjustWholeTablePercent(bin, tbl, pct)
+        remapTableGrid.invalidate()
+        refreshRemapSelectionLabel()
+        setStatus("ปรับทั้งตาราง ${tbl.title} (${if (pct > 0) "+" else ""}$pct%) แล้ว", "#2DD4BF", isConnected)
+    }
+
+    private fun setSelectedCellZero() {
+        val bin = loadedBin ?: return
+        val tbl = activeXdfTable ?: return
+        BinEditor.writeTableValue(bin, tbl, selectedRemapRow, selectedRemapCol, 0.0)
+        remapTableGrid.invalidate()
+        refreshRemapSelectionLabel()
+    }
+
+    private fun promptEditSelectedCell() {
+        val bin = loadedBin ?: return
+        val tbl = activeXdfTable ?: return
+        val cur = BinEditor.readTableValue(bin, tbl, selectedRemapRow, selectedRemapCol)
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            setText(String.format(Locale.US, "%.3f", cur))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("กรอกค่าใหม่ (${tbl.title})")
+            .setView(input)
+            .setPositiveButton("ตกลง") { _, _ ->
+                val nv = input.text.toString().toDoubleOrNull() ?: return@setPositiveButton
+                BinEditor.writeTableValue(bin, tbl, selectedRemapRow, selectedRemapCol, nv)
+                remapTableGrid.invalidate()
+                refreshRemapSelectionLabel()
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun showConstantsAndFlags() {
+        remapConstContainer.removeAllViews()
+        val bin = loadedBin
+        val xdf = loadedXdf
+        if (bin == null || xdf == null) return
+        if (xdf.constants.isEmpty() && xdf.flags.isEmpty()) return
+
+        remapConstContainer.addView(TextView(this).apply {
+            text = "ปลดรอบ / ค่าคงที่ / สวิตช์ปิด-เปิด (${xdf.constants.size + xdf.flags.size} รายการ)"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(4), dp(4), dp(4), dp(6))
+        })
+
+        xdf.constants.take(25).forEach { c ->
+            val v = BinEditor.readConstant(bin, c)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pillBg("#111B27", "#1C2C3D", 10)
+                setPadding(dp(10), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(5) }
+            }
+            val tv = TextView(this).apply {
+                text = String.format(Locale.US, "%s\nค่าปัจจุบัน: %.2f  (@0x%06X)", c.title, v, c.address)
+                setTextColor(Color.parseColor("#E2E8F0"))
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val btnEdit = styledBtn("แก้ค่า", "#123D47", "#0D2B33", "#2DD4BF", 8, 11f, "#2DD4BF") {
+                val input = EditText(this).apply {
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+                    setText(String.format(Locale.US, "%.2f", BinEditor.readConstant(bin, c)))
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(c.title)
+                    .setView(input)
+                    .setPositiveButton("บันทึก") { _, _ ->
+                        val nv = input.text.toString().toDoubleOrNull() ?: return@setPositiveButton
+                        BinEditor.writeConstant(bin, c, nv)
+                        showConstantsAndFlags()
+                    }
+                    .setNegativeButton("ยกเลิก", null)
+                    .show()
+            }
+            row.addView(tv)
+            row.addView(btnEdit)
+            remapConstContainer.addView(row)
+        }
+
+        xdf.flags.take(20).forEach { f ->
+            val isOn = BinEditor.readFlag(bin, f)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pillBg("#111B27", "#1C2C3D", 10)
+                setPadding(dp(10), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(5) }
+            }
+            val tv = TextView(this).apply {
+                text = "${f.title}\nสถานะ: ${if (isOn) "ON (เปิด)" else "OFF (ปิด)"}"
+                setTextColor(Color.parseColor(if (isOn) "#4ADE80" else "#F87171"))
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val btnToggle = styledBtn(if (isOn) "ปิด OFF" else "เปิด ON", "#1E293B", "#0F172A", "#475569", 8, 11f) {
+                BinEditor.writeFlag(bin, f, !isOn)
+                showConstantsAndFlags()
+            }
+            row.addView(tv)
+            row.addView(btnToggle)
+            remapConstContainer.addView(row)
+        }
+    }
+
+    private fun compareSecondBin(uri: Uri) {
+        val binA = loadedBin ?: return
+        try {
+            val binB = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            tvBinDiffOutput.text = BinEditor.diffBins(binA, binB)
+        } catch (e: Exception) {
+            tvBinDiffOutput.text = "เทียบไฟล์ไม่สำเร็จ: ${e.message}"
+        }
+    }
+
+    private fun saveEditedBinFile() {
+        val bin = loadedBin ?: run {
+            setStatus("ยังไม่ได้เปิดไฟล์ .BIN", "#F87171", isConnected)
+            return
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = "K2SF_Tuned_$stamp.bin"
+        try {
+            saveBytesToDownloads(fileName, bin, "application/octet-stream")
+            setStatus("บันทึกไฟล์จูน: $fileName แล้ว", "#2DD4BF", isConnected)
+            tvBinDiffOutput.text = "บันทึกไฟล์ .bin ใหม่สำเร็จ -> Downloads/K2SF_Monitor/$fileName\n⚠️ อย่าลืมตรวจสอบ/คำนวณ Checksum ก่อนอัดลงกล่อง ECU"
+        } catch (e: Exception) {
+            setStatus("บันทึกไฟล์ .bin ไม่สำเร็จ: ${e.message}", "#F87171", isConnected)
+        }
+    }
+
+    // =========================================================================
+    // File Exports (CSV / TXT / BIN)
+    // =========================================================================
+    private fun saveBytesToDownloads(fileName: String, data: ByteArray, mimeType: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -1267,13 +1713,11 @@ class MainActivity : AppCompatActivity() {
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("สร้างไฟล์ไม่ได้")
-            contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(content.toByteArray(Charsets.UTF_8))
-            }
+            contentResolver.openOutputStream(uri)?.use { it.write(data) }
         } else {
             val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "K2SF_Monitor")
             dir.mkdirs()
-            File(dir, fileName).writeText(content, Charsets.UTF_8)
+            File(dir, fileName).writeBytes(data)
         }
     }
 
@@ -1281,7 +1725,7 @@ class MainActivity : AppCompatActivity() {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "K2SF_FuelMap_$stamp.csv"
         try {
-            saveTextToDownloads(fileName, fuelMapTracker.exportCsv(), "text/csv")
+            saveBytesToDownloads(fileName, fuelMapTracker.exportCsv().toByteArray(Charsets.UTF_8), "text/csv")
             setStatus("บันทึกตาราง: $fileName แล้ว", "#2DD4BF", isConnected)
             tvMapLiveSummary.text = "บันทึกสำเร็จ -> Downloads/K2SF_Monitor/$fileName"
         } catch (e: Exception) {
@@ -1297,7 +1741,7 @@ class MainActivity : AppCompatActivity() {
                 commLogLines.joinToString("\n")
         }
         try {
-            saveTextToDownloads(fileName, body, "text/plain")
+            saveBytesToDownloads(fileName, body.toByteArray(Charsets.UTF_8), "text/plain")
             setStatus("บันทึก Log: $fileName แล้ว", "#2DD4BF", isConnected)
         } catch (e: Exception) {
             setStatus("บันทึก Log ไม่สำเร็จ: ${e.message}", "#F87171", isConnected)
@@ -1326,7 +1770,7 @@ class MainActivity : AppCompatActivity() {
                 dir.mkdirs()
                 BufferedWriter(FileWriter(File(dir, fileName)))
             }
-            writer.write("Time_ms,RPM,TPS_Pct,Speed_kmh,IgnAdv_Deg,Inj_ms,ECT_C,IAT_C,Batt_V,O2_V,STFT_Pct,LTFT_Pct,MAP_kPa\n")
+            writer.write("Time_ms,RPM,TPS_Pct,Speed_kmh,IgnAdv_Deg,Inj_ms,Duty_Pct,ECT_C,IAT_C,Batt_V,O2_V,STFT_Pct,LTFT_Pct,MAP_kPa\n")
             writer.flush()
             csvWriter = writer
             logStartTimeMs = System.currentTimeMillis()
@@ -1343,24 +1787,20 @@ class MainActivity : AppCompatActivity() {
     private fun writeCsvRow(d: SensorData) {
         try {
             val t = System.currentTimeMillis() - logStartTimeMs
+            val duty = ((d.injectorMs * d.rpm) / 1200.0).coerceIn(0.0, 100.0)
             val line = String.format(
                 Locale.US,
-                "%d,%d,%.1f,%d,%.1f,%.2f,%d,%d,%.1f,%.2f,%.1f,%.1f,%d\n",
-                t, d.rpm, d.tpsPercent, d.speedKmh, d.ignAdvDeg, d.injectorMs,
+                "%d,%d,%.1f,%d,%.1f,%.2f,%.1f,%d,%d,%.1f,%.2f,%.1f,%.1f,%d\n",
+                t, d.rpm, d.tpsPercent, d.speedKmh, d.ignAdvDeg, d.injectorMs, duty,
                 d.ectC, d.iatC, d.batteryV, d.o2Volt, d.stftPercent, d.ltftPercent, d.mapKpa
             )
             csvWriter?.write(line)
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun stopRecording() {
         if (!isRecording.getAndSet(false)) return
-        try {
-            csvWriter?.flush()
-            csvWriter?.close()
-        } catch (_: Exception) {
-        }
+        try { csvWriter?.flush(); csvWriter?.close() } catch (_: Exception) {}
         csvWriter = null
         runOnUiThread {
             btnRecToggle.text = "● REC CSV"
@@ -1370,7 +1810,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // ECU Actions (DTC / Probe Info / BIN Inspect)
+    // ECU Diagnostics (DTC Thai Translator / Probe)
     // =========================================================================
     private fun runReadDtc() {
         stopLivePolling()
@@ -1381,10 +1821,18 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             try {
                 val (codes, raw) = k.readDtcs()
-                appendDtcLog("--- อ่านโค้ด DTC ---")
+                appendDtcLog("\n--- ผลอ่านโค้ด DTC ---")
                 appendDtcLog(raw.trim())
-                if (codes.isEmpty()) appendDtcLog("ไม่พบโค้ดไฟโชว์ค้างในระบบ")
-                else codes.forEach { appendDtcLog("พบโค้ด: $it") }
+                if (codes.isEmpty()) {
+                    appendDtcLog("✓ ไม่พบโค้ดไฟโชว์ค้างในระบบ")
+                } else {
+                    codes.forEach { entry ->
+                        val parts = entry.substringAfter(":").trim().split("-")
+                        val mainC = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                        val subC = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                        appendDtcLog("⚠ $entry -> ${HondaDtcDictionary.describe(mainC, subC)}")
+                    }
+                }
             } catch (e: Exception) {
                 appendDtcLog("Read DTC Error: ${e.message}")
             }
@@ -1424,63 +1872,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadBinFile(uri: Uri) {
-        try {
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
-            loadedBin = bytes
-            val okSize = bytes.size == HondaKline.EXPECTED_BIN_SIZE
-            var sum32 = 0L
-            for (b in bytes) sum32 += (b.toInt() and 0xFF)
-            val headHex = HondaKline.toHex(bytes.copyOfRange(0, minOf(16, bytes.size)))
-            val tailHex = if (bytes.size >= 16) HondaKline.toHex(bytes.copyOfRange(bytes.size - 16, bytes.size)) else ""
-            tvBinInfo.text = """
-                ขนาดไฟล์: ${bytes.size} ไบต์ (${if (okSize) "ผ่าน 256 KB" else "ขนาดไม่ตรง!"})
-                Byte Sum (32-bit): 0x${"%08X".format(sum32 and 0xFFFFFFFFL)}
-                
-                Header 16 ไบต์แรก:
-                $headHex
-                
-                16 ไบต์ท้ายสุด:
-                $tailHex
-            """.trimIndent()
-            inspectBinRange(0x030000, 64)
-        } catch (e: Exception) {
-            tvBinInfo.text = "อ่านไฟล์ไม่สำเร็จ: ${e.message}"
-        }
-    }
-
-    private fun inspectBinRange(startOffset: Int, length: Int) {
-        val bytes = loadedBin ?: run {
-            tvBinHexPreview.text = "กรุณากดเลือกไฟล์ .bin ด้านบนก่อน"
-            return
-        }
-        if (startOffset < 0 || startOffset >= bytes.size) {
-            tvBinHexPreview.text = "ตำแหน่ง Offset เกินขนาดไฟล์"
-            return
-        }
-        val end = min(startOffset + length, bytes.size)
-        val sb = StringBuilder()
-        sb.append(String.format(Locale.US, "=== HEX @ 0x%06X .. 0x%06X ===\n", startOffset, end - 1))
-        var addr = startOffset
-        while (addr < end) {
-            sb.append(String.format(Locale.US, "%06X: ", addr))
-            for (i in 0 until 8) {
-                if (addr + i < end) {
-                    sb.append(String.format(Locale.US, "%02X ", bytes[addr + i].toInt() and 0xFF))
-                }
-            }
-            sb.append("\n")
-            addr += 8
-        }
-        tvBinHexPreview.text = sb.toString()
-    }
-
     private fun addCommLog(line: String) {
         synchronized(commLogLines) {
             commLogLines.add(line)
-            if (commLogLines.size > 120) {
-                commLogLines.removeAt(0)
-            }
+            if (commLogLines.size > 120) commLogLines.removeAt(0)
         }
     }
 
@@ -1513,9 +1908,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appendDtcLog(msg: String) {
-        runOnUiThread {
-            tvDtcLog.append("\n$msg")
-        }
+        runOnUiThread { tvDtcLog.append("\n$msg") }
     }
 
     override fun onDestroy() {
@@ -1524,16 +1917,269 @@ class MainActivity : AppCompatActivity() {
         try {
             unregisterReceiver(usbReceiver)
             serialPort?.close()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         ioExecutor.shutdownNow()
     }
 }
 
 // =========================================================================
-// ตารางเก็บค่าเวลาฉีดน้ำมันแบบเรียลไทม์ (20 RPM x 13 TPS)
+// กราฟเส้นเรียลไทม์ 4 ช่องสัญญาณ (สไตล์ FKB Monitor)
 // =========================================================================
+class LiveGraphView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dpf(v: Float): Float = v * density
 
+    private val capacity = 120
+    private val rpmBuf = FloatArray(capacity)
+    private val tpsBuf = FloatArray(capacity)
+    private val o2Buf = FloatArray(capacity)
+    private val injBuf = FloatArray(capacity)
+    private var head = 0
+    private var count = 0
+
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1B2A38")
+        strokeWidth = dpf(1f)
+    }
+    private val legendPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = dpf(9.5f)
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpf(1.8f)
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+
+    fun push(rpmN: Float, tpsN: Float, o2N: Float, injN: Float) {
+        rpmBuf[head] = rpmN
+        tpsBuf[head] = tpsN
+        o2Buf[head] = o2N
+        injBuf[head] = injN
+        head = (head + 1) % capacity
+        if (count < capacity) count++
+        invalidate()
+    }
+
+    fun clear() {
+        head = 0; count = 0
+        invalidate()
+    }
+
+    private fun drawSeries(canvas: Canvas, buf: FloatArray, colorHex: String, left: Float, top: Float, w: Float, h: Float) {
+        if (count < 2) return
+        linePaint.color = Color.parseColor(colorHex)
+        path.reset()
+        val step = w / (capacity - 1).toFloat()
+        val startIdx = (head - count + capacity) % capacity
+        for (i in 0 until count) {
+            val idx = (startIdx + i) % capacity
+            val x = left + i * step
+            val y = top + h * (1f - buf[idx].coerceIn(0f, 1f))
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        canvas.drawPath(path, linePaint)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat(); val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val padX = dpf(8f)
+        val topArea = dpf(20f)
+        val bottomArea = dpf(6f)
+        val plotW = w - padX * 2f
+        val plotH = (h - topArea - bottomArea).coerceAtLeast(10f)
+
+        // Legend
+        val legendY = dpf(13f)
+        legendPaint.color = Color.parseColor("#2DD4BF"); canvas.drawText("■ RPM", padX, legendY, legendPaint)
+        legendPaint.color = Color.parseColor("#FBBF24"); canvas.drawText("■ TPS", padX + dpf(52f), legendY, legendPaint)
+        legendPaint.color = Color.parseColor("#FB7185"); canvas.drawText("■ O2", padX + dpf(104f), legendY, legendPaint)
+        legendPaint.color = Color.parseColor("#C084FC"); canvas.drawText("■ INJ", padX + dpf(146f), legendY, legendPaint)
+
+        // Horizontal Grid
+        for (i in 0..3) {
+            val y = topArea + plotH * (i / 3f)
+            canvas.drawLine(padX, y, padX + plotW, y, gridPaint)
+        }
+
+        drawSeries(canvas, rpmBuf, "#2DD4BF", padX, topArea, plotW, plotH)
+        drawSeries(canvas, tpsBuf, "#FBBF24", padX, topArea, plotW, plotH)
+        drawSeries(canvas, o2Buf, "#FB7185", padX, topArea, plotW, plotH)
+        drawSeries(canvas, injBuf, "#C084FC", padX, topArea, plotW, plotH)
+    }
+}
+
+// =========================================================================
+// ตารางแก้ไขไฟล์จูนจาก .XDF + .BIN (แตะเลือกช่องได้ + Heatmap)
+// =========================================================================
+class RemapTableGridView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dpf(v: Float): Float = v * density
+
+    private var binRef: ByteArray? = null
+    private var tableRef: XdfTable? = null
+    private var selectedRow = 0
+    private var selectedCol = 0
+    private var downX = 0f
+    private var downY = 0f
+
+    var onCellSelected: ((Int, Int) -> Unit)? = null
+
+    private val rowHeaderW = dpf(50f)
+    private val colHeaderH = dpf(26f)
+    private val cellW = dpf(52f)
+    private val cellH = dpf(25f)
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = dpf(1f); color = Color.parseColor("#1B2A38")
+    }
+    private val selectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = dpf(2.5f); color = Color.parseColor("#FBBF24")
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = dpf(10f); textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+
+    fun bind(bin: ByteArray?, table: XdfTable?) {
+        binRef = bin
+        tableRef = table
+        selectedRow = 0; selectedCol = 0
+        requestLayout()
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val tbl = tableRef
+        if (tbl == null) {
+            setMeasuredDimension(dpf(260f).toInt(), dpf(60f).toInt())
+        } else {
+            val w = (rowHeaderW + tbl.cols * cellW).toInt()
+            val h = (colHeaderH + tbl.rows * cellH).toInt()
+            setMeasuredDimension(w, h)
+        }
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val tbl = tableRef ?: return false
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x; downY = event.y
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (abs(event.x - downX) < dpf(14f) && abs(event.y - downY) < dpf(14f)) {
+                    val c = ((event.x - rowHeaderW) / cellW).toInt()
+                    val r = ((event.y - colHeaderH) / cellH).toInt()
+                    if (r in 0 until tbl.rows && c in 0 until tbl.cols) {
+                        selectedRow = r; selectedCol = c
+                        onCellSelected?.invoke(r, c)
+                        invalidate()
+                        performClick()
+                    }
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun lerpColor(c1: Int, c2: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        return Color.rgb(
+            (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * f).toInt(),
+            (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * f).toInt(),
+            (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * f).toInt()
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val bin = binRef
+        val tbl = tableRef
+        if (bin == null || tbl == null) {
+            textPaint.color = Color.parseColor("#64748B")
+            canvas.drawText("เปิด .BIN และ .XDF เพื่อแสดงตารางจูน", width / 2f, height / 2f + dpf(4f), textPaint)
+            return
+        }
+
+        // Compute min/max for heatmap scaling
+        var minV = Double.MAX_VALUE
+        var maxV = -Double.MAX_VALUE
+        val vals = Array(tbl.rows) { r ->
+            DoubleArray(tbl.cols) { c ->
+                val v = BinEditor.readTableValue(bin, tbl, r, c)
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
+                v
+            }
+        }
+        val span = (maxV - minV).let { if (it < 1e-6) 1.0 else it }
+
+        // Corner
+        bgPaint.color = Color.parseColor("#0F1822")
+        canvas.drawRect(0f, 0f, rowHeaderW, colHeaderH, bgPaint)
+        canvas.drawRect(0f, 0f, rowHeaderW, colHeaderH, borderPaint)
+        textPaint.color = Color.parseColor("#2DD4BF")
+        canvas.drawText("Y\\X", rowHeaderW / 2f, colHeaderH * 0.68f, textPaint)
+
+        // X Axis Header
+        for (c in 0 until tbl.cols) {
+            val left = rowHeaderW + c * cellW
+            bgPaint.color = if (c == selectedCol) Color.parseColor("#123D47") else Color.parseColor("#0F1822")
+            canvas.drawRect(left, 0f, left + cellW, colHeaderH, bgPaint)
+            canvas.drawRect(left, 0f, left + cellW, colHeaderH, borderPaint)
+            textPaint.color = if (c == selectedCol) Color.parseColor("#FBBF24") else Color.parseColor("#94A3B8")
+            canvas.drawText(tbl.xLabels.getOrNull(c) ?: c.toString(), left + cellW / 2f, colHeaderH * 0.68f, textPaint)
+        }
+
+        // Rows
+        for (r in 0 until tbl.rows) {
+            val top = colHeaderH + r * cellH
+            val ty = top + cellH * 0.68f
+
+            bgPaint.color = if (r == selectedRow) Color.parseColor("#123D47") else Color.parseColor("#0F1822")
+            canvas.drawRect(0f, top, rowHeaderW, top + cellH, bgPaint)
+            canvas.drawRect(0f, top, rowHeaderW, top + cellH, borderPaint)
+            textPaint.color = if (r == selectedRow) Color.parseColor("#FBBF24") else Color.parseColor("#CBD5E1")
+            canvas.drawText(tbl.yLabels.getOrNull(r) ?: r.toString(), rowHeaderW / 2f, ty, textPaint)
+
+            for (c in 0 until tbl.cols) {
+                val left = rowHeaderW + c * cellW
+                val v = vals[r][c]
+                val t = ((v - minV) / span).toFloat()
+                bgPaint.color = when {
+                    t < 0.5f -> lerpColor(Color.parseColor("#1E3A8A"), Color.parseColor("#15803D"), t * 2f)
+                    else -> lerpColor(Color.parseColor("#B45309"), Color.parseColor("#B91C1C"), (t - 0.5f) * 2f)
+                }
+                canvas.drawRect(left, top, left + cellW, top + cellH, bgPaint)
+                canvas.drawRect(left, top, left + cellW, top + cellH, borderPaint)
+                textPaint.color = Color.WHITE
+                val txt = if (abs(v) >= 100) String.format(Locale.US, "%.0f", v) else String.format(Locale.US, "%.2f", v)
+                canvas.drawText(txt, left + cellW / 2f, ty, textPaint)
+            }
+        }
+
+        // Selected Cell Border
+        val sl = rowHeaderW + selectedCol * cellW
+        val st = colHeaderH + selectedRow * cellH
+        canvas.drawRect(sl + 1f, st + 1f, sl + cellW - 1f, st + cellH - 1f, selectPaint)
+    }
+}
+
+// =========================================================================
+// ตารางเก็บค่าเวลาฉีดสด (20 RPM x 13 TPS)
+// =========================================================================
 enum class FuelMapMode(val shortLabel: String) {
     INJ_AVG("INJ AVG"),
     INJ_MAX("INJ MAX"),
@@ -1554,10 +2200,7 @@ class FuelMapCell {
     fun o2Avg(): Double = if (hits > 0) o2Sum / hits else 0.0
     fun trimAvg(): Double = if (hits > 0) trimSum / hits else 0.0
     fun ignAvg(): Double = if (hits > 0) ignSum / hits else 0.0
-
-    fun reset() {
-        hits = 0; injSum = 0.0; injMax = 0.0; o2Sum = 0.0; trimSum = 0.0; ignSum = 0.0
-    }
+    fun reset() { hits = 0; injSum = 0.0; injMax = 0.0; o2Sum = 0.0; trimSum = 0.0; ignSum = 0.0 }
 }
 
 class FuelMapTracker {
@@ -1566,7 +2209,6 @@ class FuelMapTracker {
         6000, 6500, 7000, 7500, 8000, 8500, 9000, 9500, 10000, 10500
     )
     val tpsAxis = intArrayOf(0, 2, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 100)
-
     val grid = Array(rpmAxis.size) { Array(tpsAxis.size) { FuelMapCell() } }
     var activeRow = -1
     var activeCol = -1
@@ -1577,10 +2219,7 @@ class FuelMapTracker {
         var bestDiff = abs(value - axis[0])
         for (i in 1 until axis.size) {
             val diff = abs(value - axis[i])
-            if (diff < bestDiff) {
-                bestDiff = diff
-                bestIdx = i
-            }
+            if (diff < bestDiff) { bestDiff = diff; bestIdx = i }
         }
         return bestIdx
     }
@@ -1589,9 +2228,7 @@ class FuelMapTracker {
     fun record(d: SensorData) {
         val r = findNearest(d.rpm.toDouble(), rpmAxis)
         val c = findNearest(d.tpsPercent, tpsAxis)
-        activeRow = r
-        activeCol = c
-
+        activeRow = r; activeCol = c
         if (d.rpm >= 400) {
             val cell = grid[r][c]
             cell.hits++
@@ -1604,14 +2241,11 @@ class FuelMapTracker {
         }
     }
 
-    @Synchronized
-    fun getTotalSamples(): Int = totalSamples
+    @Synchronized fun getTotalSamples(): Int = totalSamples
 
     @Synchronized
     fun clear() {
-        for (r in grid.indices) {
-            for (c in grid[r].indices) grid[r][c].reset()
-        }
+        for (r in grid.indices) for (c in grid[r].indices) grid[r][c].reset()
         activeRow = -1; activeCol = -1; totalSamples = 0
     }
 
@@ -1619,8 +2253,7 @@ class FuelMapTracker {
     fun exportCsv(): String {
         val sb = StringBuilder()
         fun writeSection(title: String, formatter: (FuelMapCell) -> String) {
-            sb.append(title).append("\n")
-            sb.append("RPM\\TPS%")
+            sb.append(title).append("\nRPM\\TPS%")
             tpsAxis.forEach { sb.append(",").append(it).append("%") }
             sb.append("\n")
             for (r in rpmAxis.indices) {
@@ -1643,11 +2276,7 @@ class FuelMapTracker {
     }
 }
 
-class FuelMapGridView(
-    context: Context,
-    private val tracker: FuelMapTracker
-) : View(context) {
-
+class FuelMapGridView(context: Context, private val tracker: FuelMapTracker) : View(context) {
     var mode: FuelMapMode = FuelMapMode.INJ_AVG
     private val density = resources.displayMetrics.density
     private fun dpf(v: Float): Float = v * density
@@ -1659,39 +2288,34 @@ class FuelMapGridView(
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dpf(1f)
-        color = Color.parseColor("#1B2A38")
+        style = Paint.Style.STROKE; strokeWidth = dpf(1f); color = Color.parseColor("#1B2A38")
     }
     private val tracerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dpf(2.5f)
-        color = Color.parseColor("#2DD4BF")
+        style = Paint.Style.STROKE; strokeWidth = dpf(2.5f); color = Color.parseColor("#2DD4BF")
     }
     private val headerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#94A3B8")
-        textSize = dpf(10.5f)
-        textAlign = Paint.Align.CENTER
+        color = Color.parseColor("#94A3B8"); textSize = dpf(10.5f); textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val cellTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = dpf(10.5f)
-        textAlign = Paint.Align.CENTER
+        textSize = dpf(10.5f); textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val totalW = (rowHeaderW + tracker.tpsAxis.size * cellW).toInt()
-        val totalH = (colHeaderH + tracker.rpmAxis.size * cellH).toInt()
-        setMeasuredDimension(totalW, totalH)
+        setMeasuredDimension(
+            (rowHeaderW + tracker.tpsAxis.size * cellW).toInt(),
+            (colHeaderH + tracker.rpmAxis.size * cellH).toInt()
+        )
     }
 
     private fun lerpColor(c1: Int, c2: Int, t: Float): Int {
         val f = t.coerceIn(0f, 1f)
-        val r = (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * f).toInt()
-        val g = (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * f).toInt()
-        val b = (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * f).toInt()
-        return Color.rgb(r, g, b)
+        return Color.rgb(
+            (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * f).toInt(),
+            (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * f).toInt(),
+            (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * f).toInt()
+        )
     }
 
     private fun injHeatColor(ms: Double): Int {
@@ -1706,9 +2330,7 @@ class FuelMapGridView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         synchronized(tracker) {
-            val cols = tracker.tpsAxis.size
-            val rows = tracker.rpmAxis.size
-
+            val cols = tracker.tpsAxis.size; val rows = tracker.rpmAxis.size
             bgPaint.color = Color.parseColor("#0F1822")
             canvas.drawRect(0f, 0f, rowHeaderW, colHeaderH, bgPaint)
             canvas.drawRect(0f, 0f, rowHeaderW, colHeaderH, borderPaint)
@@ -1727,7 +2349,6 @@ class FuelMapGridView(
             for (r in 0 until rows) {
                 val top = colHeaderH + r * cellH
                 val textY = top + cellH * 0.68f
-
                 bgPaint.color = if (r == tracker.activeRow) Color.parseColor("#123D47") else Color.parseColor("#0F1822")
                 canvas.drawRect(0f, top, rowHeaderW, top + cellH, bgPaint)
                 canvas.drawRect(0f, top, rowHeaderW, top + cellH, borderPaint)
@@ -1794,7 +2415,6 @@ class FuelMapGridView(
 // เกจวัดรอบดิจิทัลพร้อมไฟ Shift Light 10 ดวง
 // =========================================================================
 class TachometerView(context: Context) : View(context) {
-
     var shiftLightRpm = 9400
     private val density = resources.displayMetrics.density
     private fun dpf(v: Float): Float = v * density
@@ -1868,20 +2488,18 @@ class TachometerView(context: Context) : View(context) {
             canvas.drawRoundRect(ledRect, dpf(3f), dpf(3f), ledPaint)
         }
 
-        val radius = min(w * 0.36f, (h - dpf(46f)) * 0.56f)
+        val radius = min(w * 0.35f, (h - dpf(44f)) * 0.56f)
         val cx = w / 2f
-        val cy = dpf(28f) + radius + dpf(10f)
+        val cy = dpf(26f) + radius + dpf(8f)
         arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
 
-        val startAngle = 155f
-        val sweepTotal = 230f
-
-        trackPaint.strokeWidth = dpf(13f)
+        val startAngle = 155f; val sweepTotal = 230f
+        trackPaint.strokeWidth = dpf(12f)
         canvas.drawArc(arcRect, startAngle, sweepTotal, false, trackPaint)
 
         val redStart = startAngle + sweepTotal * (9000f / maxRpm)
         val redSweep = sweepTotal * (2000f / maxRpm)
-        glowPaint.strokeWidth = dpf(13f)
+        glowPaint.strokeWidth = dpf(12f)
         glowPaint.color = Color.argb(55, 239, 68, 68)
         canvas.drawArc(arcRect, redStart, redSweep, false, glowPaint)
 
@@ -1894,51 +2512,43 @@ class TachometerView(context: Context) : View(context) {
 
         val sweepRpm = sweepTotal * (rpm.toFloat() / maxRpm)
         if (sweepRpm > 0.5f) {
-            glowPaint.strokeWidth = dpf(21f)
+            glowPaint.strokeWidth = dpf(20f)
             glowPaint.color = Color.argb(65, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
             canvas.drawArc(arcRect, startAngle, sweepRpm, false, glowPaint)
 
-            activePaint.strokeWidth = dpf(13f)
+            activePaint.strokeWidth = dpf(12f)
             activePaint.color = activeColor
             canvas.drawArc(arcRect, startAngle, sweepRpm, false, activePaint)
         }
 
-        labelPaint.textSize = dpf(10.5f)
+        labelPaint.textSize = dpf(10f)
         for (k in 0..11) {
-            val angleDeg = startAngle + sweepTotal * (k / 11f)
-            val rad = Math.toRadians(angleDeg.toDouble())
+            val rad = Math.toRadians((startAngle + sweepTotal * (k / 11f)).toDouble())
             val isRed = k >= 9
             tickPaint.strokeWidth = dpf(2f)
             tickPaint.color = if (isRed) Color.parseColor("#EF4444") else Color.parseColor("#475569")
-
-            val rOuter = radius - dpf(11f)
-            val rInner = radius - dpf(18f)
+            val rOuter = radius - dpf(10f); val rInner = radius - dpf(17f)
             canvas.drawLine(
                 cx + (rOuter * cos(rad)).toFloat(), cy + (rOuter * sin(rad)).toFloat(),
                 cx + (rInner * cos(rad)).toFloat(), cy + (rInner * sin(rad)).toFloat(),
                 tickPaint
             )
             if (k % 2 == 0 || k == 11) {
-                val rText = radius - dpf(28f)
+                val rText = radius - dpf(26f)
                 labelPaint.color = if (isRed) Color.parseColor("#F87171") else Color.parseColor("#94A3B8")
-                canvas.drawText(
-                    k.toString(),
-                    cx + (rText * cos(rad)).toFloat(),
-                    cy + (rText * sin(rad)).toFloat() + dpf(3.5f),
-                    labelPaint
-                )
+                canvas.drawText(k.toString(), cx + (rText * cos(rad)).toFloat(), cy + (rText * sin(rad)).toFloat() + dpf(3.5f), labelPaint)
             }
         }
 
-        rpmTextPaint.textSize = dpf(38f)
+        rpmTextPaint.textSize = dpf(36f)
         rpmTextPaint.color = if (rpm == 0) Color.parseColor("#E2E8F0") else activeColor
         canvas.drawText(rpm.toString(), cx, cy + dpf(4f), rpmTextPaint)
 
-        subTextPaint.textSize = dpf(11f)
-        canvas.drawText("RPM", cx, cy + dpf(22f), subTextPaint)
+        subTextPaint.textSize = dpf(10.5f)
+        canvas.drawText("RPM", cx, cy + dpf(20f), subTextPaint)
 
-        peakTextPaint.textSize = dpf(12f)
-        canvas.drawText("PEAK $peakRpm RPM  •  TOP $peakSpeed km/h", cx, h - dpf(8f), peakTextPaint)
+        peakTextPaint.textSize = dpf(11.5f)
+        canvas.drawText("PEAK $peakRpm RPM  •  TOP $peakSpeed km/h", cx, h - dpf(6f), peakTextPaint)
     }
 }
 
@@ -1947,11 +2557,9 @@ class MiniBarView(
     private val centered: Boolean = false,
     defaultColor: Int = Color.CYAN
 ) : View(context) {
-
     private var value = 0f
     private var barColor = defaultColor
     private val rect = RectF()
-
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1B2A38") }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = defaultColor }
     private val midPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64748B") }
@@ -1967,7 +2575,6 @@ class MiniBarView(
         val w = width.toFloat(); val h = height.toFloat(); val r = h / 2f
         rect.set(0f, 0f, w, h)
         canvas.drawRoundRect(rect, r, r, bgPaint)
-
         fillPaint.color = barColor
         if (!centered) {
             if (value > 0.01f) {
